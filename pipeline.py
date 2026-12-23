@@ -84,7 +84,10 @@ def load(df, engine):
     insert_sql = text("""
         INSERT INTO hourly_weather (city, observed_at, temp_c, precipitation, wind_kmh)
         VALUES (:city, :observed_at, :temp_c, :precipitation, :wind_kmh)
-        ON CONFLICT (city, observed_at) DO NOTHING
+        ON CONFLICT (city, observed_at) DO UPDATE SET
+            temp_c = EXCLUDED.temp_c,
+            precipitation = EXCLUDED.precipitation,
+            wind_kmh = EXCLUDED.wind_kmh
     """)
     count_sql = text("SELECT COUNT(*) FROM hourly_weather")
     with engine.begin() as conn:
@@ -92,7 +95,7 @@ def load(df, engine):
         conn.execute(insert_sql, df.to_dict(orient="records"))
         after = conn.execute(count_sql).scalar()
     inserted = after - before
-    log.info("Load: %d new rows inserted, %d skipped as duplicates", inserted, len(df) - inserted)
+    log.info("Load: %d new rows inserted, %d existing rows refreshed", inserted, len(df) - inserted)
 
 
 def main():
