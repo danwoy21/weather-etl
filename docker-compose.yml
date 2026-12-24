@@ -20,5 +20,12 @@ services:
       - db
     profiles: ["etl"]
 
+  dashboard:
+    build: ./dashboard
+    env_file: .env.dashboard
+    ports:
+      - "8501:8501"
+    profiles: ["dashboard"]
+
 volumes:
   pgdata:
