@@ -1,20 +1,26 @@
 # Weather ETL Pipeline
 
+![Dashboard Preview](docs/dashboard.png)
+
 A containerized ETL pipeline that pulls hourly weather forecasts for Jakarta from the [Open-Meteo](https://open-meteo.com/) API, cleans them with pandas, and loads them into PostgreSQL. The load step is idempotent, so the pipeline can be re-run safely without creating duplicate rows.
 
-> **Status:** 🚧 In progress. The local pipeline works end to end. Scheduling, cloud deployment and a dashboard are next (see [Roadmap](#roadmap)).
+> **Status:** ✅ Deployed. A daily GitHub Actions job loads forecasts into Neon, and a public dashboard reads from it. https://jakarta-weather.streamlit.app/
+
+**Live demo:** https://jakarta-weather.streamlit.app/
+
+The app sleeps after 12 hours without visitors. If you see a sleeping page, click the wake-up button and wait a few seconds.
 
 ## Architecture
 
 ```
-┌──────────────┐   extract()   ┌───────────┐   transform()   ┌────────────┐   load()    ┌─────────────────────┐
-│ Open-Meteo   │ ────────────► │ Raw JSON  │ ──────────────► │ DataFrame  │ ──────────► │ PostgreSQL          │
-│ forecast API │   requests    │           │     pandas      │ (clean)    │ SQLAlchemy  │ table: hourly_weather│
-└──────────────┘               └───────────┘                 └────────────┘             └─────────────────────┘
-        └────────────── pipeline container (Python) ──────────────┘                      db container (Postgres 16)
+GitHub Actions          Open-Meteo API          Neon (PostgreSQL)         Streamlit Community Cloud
+(daily cron, 06:17 WIB)
+       │                      │                        │                           │
+       └─► pipeline.py ──► extract ──► transform ──► load (upsert) ─────────────► dashboard (read-only role)
+                         requests      pandas      SQLAlchemy                     Streamlit
 ```
 
-Both containers run in one Docker Compose project and talk over the internal Docker network.
+Locally, the same pipeline runs in Docker Compose against a PostgreSQL 16 container.
 
 ## Tech stack
 
@@ -27,18 +33,27 @@ Both containers run in one Docker Compose project and talk over the internal Doc
 | Database | PostgreSQL 16 |
 | Runtime | Docker, Docker Compose |
 | Config | `python-dotenv` (`.env`) |
+| Scheduler | GitHub Actions (daily cron) |
+| Cloud database | Neon (serverless PostgreSQL) |
+| Dashboard | Streamlit, deployed on Streamlit Community Cloud |
 
 ## Project structure
 
 ```
 weather-etl/
-├── pipeline.py          # extract, transform, load
+├── .github/workflows/
+│   └── daily_etl.yml    # scheduled + manual pipeline run
+├── dashboard/
+│   ├── app.py           # Streamlit dashboard
+│   ├── Dockerfile       # for running the dashboard locally
+│   └── requirements.txt
 ├── sql/
 │   └── init.sql         # table definition + unique constraint
+├── pipeline.py          # extract, transform, load
 ├── Dockerfile           # image for the pipeline
-├── docker-compose.yml   # db + pipeline services
-├── requirements.txt     # Python dependencies
-├── .env.example         # template for local credentials
+├── docker-compose.yml   # db, pipeline and dashboard services
+├── requirements.txt
+├── .env.example
 └── README.md
 ```
 
@@ -102,6 +117,16 @@ docker compose exec db psql -U de_user -d weather -c \
 
 You can also connect from a SQL client (DBeaver, psql) at `localhost:5433`, database `weather`.
 
+**6. (Optional) Run the dashboard locally**
+
+Create `.env.dashboard` with a `DATABASE_URL` pointing at the database you want to read, then:
+
+```bash
+docker compose --profile dashboard up --build dashboard
+```
+
+Open http://localhost:8501.
+
 ## Design decisions
 
 - **Idempotent load.** `hourly_weather` has a `UNIQUE (city, observed_at)` constraint and the load uses `INSERT ... ON CONFLICT DO NOTHING`. Running the pipeline several times on the same day does not change the row count.
@@ -111,6 +136,8 @@ You can also connect from a SQL client (DBeaver, psql) at `localhost:5433`, data
 - **Different DB host inside Docker.** From the pipeline container the database is `db:5432`. From the host machine it is `localhost:5433`. Compose overrides `DB_HOST` and `DB_PORT` for the container.
 - **Resilient and observable.** API calls retry up to 3 times with exponential backoff on timeouts, 429 and 5xx responses. Every stage logs its row counts, and any failure exits with a non-zero code so a scheduler can detect it.
 - **One codebase, local or cloud.** If `DATABASE_URL` is set (e.g. a Neon connection string), the pipeline uses it; otherwise it builds the connection from `DB_*` variables. The driver is pinned to `psycopg2` regardless of the URL prefix.
+- **Least-privilege dashboard.** The public dashboard connects with a dedicated `dashboard_ro` role that can only `SELECT` from `hourly_weather`. If its credentials ever leak, the data cannot be modified or deleted. The pipeline uses a separate owner role stored as a GitHub Actions secret.
+- **Cached reads.** The dashboard caches query results for one hour. Data changes once a day, so this avoids unnecessary queries and keeps the serverless database from waking up on every page view.
 
 ## Known limitations
 
@@ -119,6 +146,7 @@ You can also connect from a SQL client (DBeaver, psql) at `localhost:5433`, data
 - Values are model forecasts, not observations.
 - Only one city (Jakarta) is configured.
 - The load sends one statement per row, which takes about 30 seconds from GitHub-hosted runners to the Neon database in Singapore. Batching the insert would reduce this.
+- The dashboard sleeps after 12 hours without visitors (Streamlit Community Cloud free tier). The first visit after that, and the first query after the Neon compute idles, can take several seconds.
 
 ## Roadmap
 
@@ -129,7 +157,7 @@ You can also connect from a SQL client (DBeaver, psql) at `localhost:5433`, data
 - [x] Logging and retry on API failure
 - [x] Daily scheduling with GitHub Actions
 - [x] Cloud database (Neon)
-- [ ] Public dashboard (Streamlit Community Cloud)
+- [x] Public dashboard (Streamlit Community Cloud)
 - [ ] Multiple cities
 - [ ] Architecture diagram image
 
