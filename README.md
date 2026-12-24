@@ -43,8 +43,10 @@ weather-etl/
 ```
 
 ## Getting started
+To write to a cloud database such as Neon instead of the local container, set `DATABASE_URL` in `.env`; it takes priority over the `DB_*` variables.
 # Optional: full connection string (e.g. Neon). Overrides DB_* variables when set.
 # DATABASE_URL=postgresql://user:password@host/dbname?sslmode=require
+
 
 **Prerequisites:** Docker Desktop (with Compose v2) and Git.
 
@@ -103,16 +105,20 @@ You can also connect from a SQL client (DBeaver, psql) at `localhost:5433`, data
 ## Design decisions
 
 - **Idempotent load.** `hourly_weather` has a `UNIQUE (city, observed_at)` constraint and the load uses `INSERT ... ON CONFLICT DO NOTHING`. Running the pipeline several times on the same day does not change the row count.
-- **Forecast data, first value wins.** The API returns a rolling 7-day *forecast*, so the same hour can get a different predicted value on later days. With `DO NOTHING`, the first prediction stored is kept. Switching to `DO UPDATE` would keep the latest prediction instead. For a dataset meant to represent "what actually happened", the Open-Meteo historical archive API would be the better source.
+- **Upsert instead of "first value wins".** The API returns a rolling 7-day *forecast* and the pipeline runs daily. With `DO NOTHING`, each hour would stay frozen at the first prediction it ever appeared with: a forecast made 6 to 7 days ahead, which is the least accurate. With `DO UPDATE`, each hour is refreshed on every run, so its final stored value comes from the last run that included it. The data is still a model forecast, not a station observation. For true observed values, the Open-Meteo historical archive API would be the better source.
 - **Secrets stay out of the code.** Credentials are read from `.env`, which is git-ignored and excluded from the Docker image. Only `.env.example` is committed.
 - **Pipeline runs in a container.** Anyone can run the project with Docker alone, with no local Python setup. The `pipeline` service uses a Compose profile (`etl`) because it is a one-shot job, not a long-running server, so it does not start with `docker compose up`.
 - **Different DB host inside Docker.** From the pipeline container the database is `db:5432`. From the host machine it is `localhost:5433`. Compose overrides `DB_HOST` and `DB_PORT` for the container.
 - **Resilient and observable.** API calls retry up to 3 times with exponential backoff on timeouts, 429 and 5xx responses. Every stage logs its row counts, and any failure exits with a non-zero code so a scheduler can detect it.
 - **One codebase, local or cloud.** If `DATABASE_URL` is set (e.g. a Neon connection string), the pipeline uses it; otherwise it builds the connection from `DB_*` variables. The driver is pinned to `psycopg2` regardless of the URL prefix.
+
 ## Known limitations
 
-- **Gaps if a day is skipped.** The forecast window starts at "today", so a day on which the pipeline does not run is never collected. Automated daily scheduling (see Roadmap) addresses this.
+- GitHub's scheduler is best-effort: runs can start a few minutes late and are occasionally skipped. Because each run covers the next 7 days, a missed run leaves values slightly stale rather than missing. Gaps appear only if the pipeline stays down for more than 7 days.
+- In public repositories, scheduled workflows are disabled after 60 days without repository activity. Re-enable them from the Actions tab or push a commit.
+- Values are model forecasts, not observations.
 - Only one city (Jakarta) is configured.
+- The load sends one statement per row, which takes about 30 seconds from GitHub-hosted runners to the Neon database in Singapore. Batching the insert would reduce this.
 
 ## Roadmap
 
@@ -121,7 +127,7 @@ You can also connect from a SQL client (DBeaver, psql) at `localhost:5433`, data
 - [x] Idempotent load (unique constraint + `ON CONFLICT`)
 - [x] Containerized pipeline
 - [x] Logging and retry on API failure
-- [ ] Daily scheduling with GitHub Actions
+- [x] Daily scheduling with GitHub Actions
 - [x] Cloud database (Neon)
 - [ ] Public dashboard (Streamlit Community Cloud)
 - [ ] Multiple cities
